@@ -1,0 +1,1119 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Wed Apr 29 13:22:03 2026
+
+@author: adnan.shahriar
+"""
+
+import numpy as np
+import cadquery as cq
+
+from BoundaryRotationIntersection import intersection_finder
+from HermitePolynomialGenerator import hermite_curve_3d
+from RotationForAll import *
+from Plotter import *
+
+
+# ============================================================================
+# GLOBAL GEOMETRY / INPUT DATA
+# ============================================================================
+
+Boundary_corners = np.array([
+    [ 0.2667    , -0.18505523,  0.        ],
+    [ 0.2667    ,  0.20102477,  0.        ],
+    [-0.2667    ,  0.20102477,  0.        ],
+    [-0.2667    , -0.18505523,  0.        ]
+], dtype=float)
+
+
+# ============================================================================
+# BASIC GEOMETRY HELPERS
+# ============================================================================
+
+def circular_pattern(points, n, center=(0.0, 0.0), start_angle=0.0):
+    """
+    Create n circular-pattern copies of a 2D point set.
+
+    Returns
+    -------
+    patterned : (m, 2, n) array
+        m = number of points in one segment
+        n = number of repeated segments
+    """
+    points = np.asarray(points, dtype=float)
+    center = np.asarray(center, dtype=float)
+
+    m = points.shape[0]
+    patterned = np.zeros((m, 2, n), dtype=float)
+
+    for i in range(n):
+        theta = start_angle + 2 * np.pi * i / n
+
+        R = np.array([
+            [np.cos(theta), -np.sin(theta)],
+            [np.sin(theta),  np.cos(theta)]
+        ])
+
+        rotated = (points - center) @ R.T + center
+        patterned[:, :, i] = rotated
+
+    return patterned
+
+
+def circle_points(center, radius, n=80):
+    """
+    Sample points on a 2D circle.
+    """
+    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    x = center[0] + radius * np.cos(ang)
+    y = center[1] + radius * np.sin(ang)
+    return np.column_stack([x, y])
+
+
+def closed_wire_from_pts(pts):
+    """
+    Convert a 2D closed polygon point set to a CadQuery wire in XY plane.
+    """
+    pts = np.asarray(pts, dtype=float)
+
+    if not np.allclose(pts[0], pts[-1]):
+        pts = np.vstack([pts, pts[0]])
+
+    return cq.Wire.makePolygon([
+        cq.Vector(float(x), float(y), 0.0) for x, y in pts
+    ])
+
+
+# ============================================================================
+# MAIN DIMENSIONS / PARAMETERS
+# ============================================================================
+
+Motor_mount_radius = 0.06348949
+Motor_back_hole_radius = 0.05149949
+Mount_screw_radius = 0.00305193
+Plastic_thickness = 0.00254
+
+Screw_surrounding_region_radius = Motor_mount_radius - Motor_back_hole_radius  # 0.0125
+
+Bottom_support_locations = np.array([-0.02125, -0.0113], dtype=float)
+# Bottom_support_locations[1] = Bottom_support_locations[0] + Screw_surrounding_region_radius + Plastic_thickness
+
+Bottom_support_locations[1] = Bottom_support_locations[0]*-1 - Plastic_thickness
+
+
+Top_support_locations = np.array([-0.01124, 0 - Plastic_thickness / 2], dtype=float)
+
+Top_support_locations[1] = -Top_support_locations[0]
+
+offset_amount = Plastic_thickness
+
+Screw_surrounding_region_radius_offset = Screw_surrounding_region_radius - offset_amount
+Mount_screw_radius_offset = Mount_screw_radius + offset_amount
+
+
+# ============================================================================
+# MOTOR / SCREW CENTER LOCATIONS
+# ============================================================================
+
+angles4 = np.deg2rad([45, 135, 225, 315])
+centers = np.column_stack([
+    Motor_mount_radius * np.cos(angles4),
+    Motor_mount_radius * np.sin(angles4)
+])
+
+
+# ============================================================================
+# CONNECTION LINK BASE SHAPE
+# ============================================================================
+
+# 1) screw surrounding circle, then offset
+r1_for_link = Screw_surrounding_region_radius - offset_amount / 2
+
+# 2) motor back hole circle, then offset
+r2_for_link = Mount_screw_radius + offset_amount / 2
+
+One_link = np.array([
+    [r2_for_link,  offset_amount / 2],
+    [r1_for_link,  offset_amount / 2],
+    [r1_for_link, -offset_amount / 2],
+    [r2_for_link, -offset_amount / 2]
+], dtype=float)
+
+n = 8
+
+Connection_zone_Q1 = circular_pattern(One_link, n) + centers[0, :][None, :, None]
+Connection_zone_Q2 = circular_pattern(One_link, n) + centers[1, :][None, :, None]
+Connection_zone_Q3 = circular_pattern(One_link, n) + centers[2, :][None, :, None]
+Connection_zone_Q4 = circular_pattern(One_link, n) + centers[3, :][None, :, None]
+
+
+# ============================================================================
+# SCREW REGION BUILDER
+# ============================================================================
+
+def build_screw_region(
+    C,
+    Pt,
+    theta_deg,
+    radius,
+    plastic_thickness,
+    offset_amount,
+    start_tangent_sign,
+    start_tangent_weight,
+    end_tangent_weight,
+    npts=50
+):
+    """
+    Build one screw support region made of:
+      - outer Hermite curve
+      - inner offset curve
+      - region band
+      - centerline ('middle')
+      - centerline tangents
+
+    Notes
+    -----
+    Logic is unchanged from your original implementation.
+    """
+
+    theta = np.deg2rad(theta_deg)
+
+    # Start point on circle
+    P0 = C + (radius - plastic_thickness) * np.array([np.cos(theta), np.sin(theta)])
+
+    # Tangent based on circle tangency
+    r = (P0 - C) / np.linalg.norm(P0 - C)
+    T0 = np.array([-r[1], r[0]]) * start_tangent_weight
+
+    # Convert to 3D
+    P03d = np.array([P0[0], P0[1], 0.0], dtype=float)
+    Pt3d = np.array([Pt[0], Pt[1], 0.0], dtype=float)
+
+    # Outer curve
+    outer = hermite_curve_3d(
+        P03d,
+        Pt3d,
+        [start_tangent_sign * T0[0], start_tangent_sign * T0[1], 0.0],
+        [0.0, end_tangent_weight, 0.0],
+        npts
+    )
+
+    # Inner offset curve
+    inner = offset_curve_xy(outer, offset_amount)
+
+    # Region band
+    region = np.vstack([
+        outer,
+        inner[::-1]
+    ])
+
+    # Middle line
+    middle = (outer + inner) / 2
+    middle = middle[np.argsort(-middle[:, 1])]
+
+    def curve_tangent_fdm(curve):
+        """
+        Finite-difference tangent for an Nx3 curve.
+        Returns unit tangents.
+        """
+        curve = np.asarray(curve, dtype=float)
+        tangents = np.zeros_like(curve)
+
+        tangents[1:-1] = curve[2:] - curve[:-2]
+        tangents[0] = curve[1] - curve[0]
+        tangents[-1] = curve[-1] - curve[-2]
+
+        norms = np.linalg.norm(tangents, axis=1, keepdims=True)
+        norms[norms < 1e-14] = 1.0
+        tangents = tangents / norms
+
+        return tangents
+
+    middle_tangent = curve_tangent_fdm(middle)
+
+    return outer, inner, region, middle, middle_tangent
+
+
+# ============================================================================
+# TRUSS POINT BUILDER
+# ============================================================================
+
+def build_point_truss(
+    middle_1,
+    middle_2,
+    middle_tangent_1,
+    middle_tangent_2,
+    theta_inside_min_deg=45,
+    theta_inside_max_deg=45,
+    theta_outside_min_deg=90.0,
+    theta_outside_max_deg=135.0,
+    yclip = np.array([None, None])
+):
+    """
+    Build zig-zag / truss connection points between two middle curves.
+
+    Notes
+    -----
+    Logic is preserved from your original code.
+    """
+
+    # yidx = np.array([0, -1], dtype=int)
+    # if yclip[0] is not None or yclip[1] is not None:
+    #     yidx[0] = np.argmin(np.abs(middle_1[:, 1] - yclip[0]))
+    #     yidx[1] = np.argmin(np.abs(middle_1[:, 1] - yclip[1]))
+    #     i0 = min(yidx[0], yidx[1])
+    #     i1 = max(yidx[0], yidx[1])
+    
+
+    #     middle_1 = middle_1[i0:i1]
+    #     middle_2 = middle_2[i0:i1]
+    #     middle_tangent_1 = middle_tangent_1[i0:i1]
+    #     middle_tangent_2 = middle_tangent_2[i0:i1] 
+    
+        
+
+    # Search order: top to bottom by y
+    idx1 = middle_1[::-1].copy()
+    idx1_tangent = middle_tangent_1[::-1].copy()
+
+    idx2 = middle_2[::-1].copy()
+    idx2_tangent = middle_tangent_2[::-1].copy()
+
+    Point_truss = []
+
+    # Force tangents downward in y if needed
+    if np.max(idx1_tangent[:, 1]) > 0:
+        idx1_tangent[:, 1] = -idx1_tangent[:, 1]
+
+    if np.max(idx2_tangent[:, 1]) > 0:
+        idx2_tangent[:, 1] = -idx2_tangent[:, 1]
+
+    # Linear angle variation based on y
+    ymax = np.max(middle_1[:, 1])
+    ymin = np.min(middle_1[:, 1])
+
+    m_outside = (theta_outside_max_deg - theta_outside_min_deg) / (ymax - ymin)
+    c_outside = theta_outside_max_deg - m_outside * ymax
+
+    m_inside = (theta_inside_max_deg - theta_inside_min_deg) / (ymax - ymin)
+    c_inside = theta_inside_max_deg - m_inside * ymax
+
+    c = 0
+    FP = 0
+
+    while idx1[FP, 1] < np.max(idx1[:, 1]):
+
+        if c % 2 == 0:
+            P = idx1[FP, :]
+            tangent_target = idx1_tangent[FP, :]
+            theta_target = np.deg2rad(c_outside + m_outside * P[1])
+            CV = middle_2.copy()
+        else:
+            P = idx2[FP, :]
+            tangent_target = -idx2_tangent[FP, :]
+            theta_target = np.deg2rad(c_inside + m_inside * P[1])
+            CV = middle_1.copy()
+
+        FP_previous = FP
+
+        dp = np.zeros(CV.shape[0])
+        distance =np.zeros(CV.shape[0])
+
+        dp[:] = 1000
+
+        for jj in range(CV.shape[0]):
+            
+            P2 = CV[jj, :]
+
+            Vector = P2 - P
+            nrm = np.linalg.norm(Vector)
+
+            if nrm < 1e-12:
+                dp[jj] = np.inf
+                continue
+
+            distance[jj] = nrm
+
+            Vector_n = Vector / nrm
+            dp[jj] = abs(np.dot(tangent_target, Vector_n) - np.cos(theta_target))
+
+
+        min_distance = np.min(distance)        
+
+        for jjj in range(CV.shape[0]):
+            
+            if distance[jjj]  > abs(min_distance / np.cos(theta_target)):
+    
+                dp[jjj] = 1000
+            
+
+        # print(dp)
+        # print(distance)
+        # print(min_distance)
+        # print(min_distance / np.cos(theta_target))
+        
+
+            
+        index = np.argmin(dp)
+        
+        FP = CV.shape[0] - index - 1
+
+        P2S = CV[index]
+        Point_truss.append(P.copy())
+        Point_truss.append(P2S.copy())
+
+        c = c + 1
+
+        if c > idx1.shape[0]:
+            print("Unable to create. Change theta requirements")
+            break
+
+    Point_truss = np.array(Point_truss, dtype=float)
+    
+    
+
+    return Point_truss, idx1, idx2, idx1_tangent, idx2_tangent
+
+
+# ============================================================================
+# TOP BUILDER
+# ============================================================================
+
+# --------------------------------------------------------------------------
+# Top main beam segments
+# --------------------------------------------------------------------------
+C = centers[1, :]
+Pt = np.array([Top_support_locations[0], Boundary_corners[1, 1]], dtype=float)
+
+(_, _, Screw_region_from_outside_to_top, middle_1_top, middle_tangent_1_top) = build_screw_region(
+    C=C,
+    Pt=Pt,
+    theta_deg=135,
+    radius=Screw_surrounding_region_radius,
+    plastic_thickness=Plastic_thickness,
+    offset_amount=offset_amount,
+    start_tangent_sign=-1.0,
+    start_tangent_weight=0.15,
+    end_tangent_weight=0.45,
+    npts=50
+)
+
+Pt = np.array([Top_support_locations[1], Boundary_corners[1, 1]], dtype=float)
+
+(_, _, Screw_region_from_inside_to_top, middle_2_top, middle_tangent_2_top) = build_screw_region(
+    C=C,
+    Pt=Pt,
+    theta_deg=-45,
+    radius=Screw_surrounding_region_radius - 2 * Plastic_thickness,
+    plastic_thickness=-Plastic_thickness,
+    offset_amount=-offset_amount,
+    start_tangent_sign=1.0,
+    start_tangent_weight=0.15,
+    end_tangent_weight=0.55,
+    npts=50
+)
+
+# --------------------------------------------------------------------------
+# Top truss reinforcement
+# --------------------------------------------------------------------------
+
+Top_supporting_truss_range = np.array([
+    np.min(middle_1_top[:, 1]) * 1*0,
+    np.max(middle_1_top[:, 1]) / 2.5
+], dtype=float)
+
+
+
+
+# Point_truss_top, _, _, _, _ = build_point_truss(
+#     middle_2_top,
+#     middle_1_top,
+#     middle_tangent_2_top,
+#     middle_tangent_1_top,
+#     theta_inside_min_deg=135,
+#     theta_inside_max_deg=-155,
+#     theta_outside_min_deg=110.0,
+#     theta_outside_max_deg=135.0,
+#     yclip = Top_supporting_truss_range
+# )
+
+
+# Point_truss_top, _, _, _, _ = build_point_truss(
+#     middle_2_top,
+#     middle_1_top,
+#     middle_tangent_2_top,
+#     middle_tangent_1_top,
+#     theta_inside_min_deg=90,
+#     theta_inside_max_deg=45,
+#     theta_outside_min_deg=90,
+#     theta_outside_max_deg=90,
+#     yclip = Top_supporting_truss_range
+# )
+
+
+
+Point_truss_top, _, _, _, _ = build_point_truss(
+    middle_2_top,
+    middle_1_top,
+    middle_tangent_2_top,
+    middle_tangent_1_top,
+    theta_inside_min_deg=45,
+    theta_inside_max_deg=-45,
+    theta_outside_min_deg=45,
+    theta_outside_max_deg=45,
+    yclip = Top_supporting_truss_range
+)
+
+
+
+n_seg = Point_truss_top.shape[0] // 2
+Point_truss_segments_top_half = np.zeros((4, 3, n_seg), dtype=float)
+
+for k in range(n_seg):
+    seg = Point_truss_top[2*k:2*k+2, :]
+
+    Point_truss_inner_segments = offset_curve_xy(seg, offset_amount / 2)
+    Point_truss_outer_segments = offset_curve_xy(seg, -offset_amount / 2)
+
+    Point_truss_band = np.vstack([
+        Point_truss_inner_segments,
+        Point_truss_outer_segments[::-1]
+    ])
+
+    Point_truss_segments_top_half[:, :, k] = Point_truss_band
+
+
+
+
+# ============================================================================
+# MID CONNECTOR
+# ============================================================================    
+    
+n_seg = Point_truss_top.shape[0] // 4 -1
+
+Mid_support_range = np.array([
+    np.min(Point_truss_top[:, 1]) * 1.25,
+    np.max(Point_truss_top[:, 1]) * 0.5
+], dtype=float)
+
+# maximum possible number of accepted segments = n_seg
+Mid_truss = np.zeros((4, 3, n_seg), dtype=float)
+
+c = 0
+for k in range(n_seg):
+    point0 = Point_truss_top[4*k-4, :]
+
+    if point0[1] < Mid_support_range[1] and point0[1] > Mid_support_range[0]:
+        pointmid = point0.copy()
+        pointmid[0] = 0
+        
+        if np.abs(point0[0])<Plastic_thickness/4: 
+            break
+
+        seg = np.array([
+            point0,
+            pointmid
+        ], dtype=float)
+
+        inner_segments = offset_curve_xy(seg,  offset_amount / 2)
+        outer_segments = offset_curve_xy(seg, -offset_amount / 2)
+
+        Mid_truss_band = np.vstack([
+            inner_segments,
+            outer_segments[::-1]
+        ])
+
+        Mid_truss[:, :, c] = Mid_truss_band
+        c = c + 1
+
+# keep only filled entries
+Mid_truss = Mid_truss[:, :, :c]
+
+
+# Combine all into one
+# Point_truss_segments_top_half = np.concatenate((Point_truss_segments_top_half, Mid_truss), axis=2)
+    
+
+
+
+
+
+
+
+# ============================================================================
+# BOTTOM BUILDER
+# ============================================================================
+
+# --------------------------------------------------------------------------
+# Bottom main beam segments
+# --------------------------------------------------------------------------
+C = centers[2, :]
+Pt1 = np.array([Bottom_support_locations[0], Boundary_corners[0, 1]], dtype=float)
+
+(_, _, Screw_region_from_outside_to_bottom, middle_1_bottom, middle_tangent_1_bottom) = build_screw_region(
+    C=C,
+    Pt=Pt1,
+    theta_deg=210,
+    radius=Screw_surrounding_region_radius,
+    plastic_thickness=Plastic_thickness,
+    offset_amount=-offset_amount,
+    start_tangent_sign=1.0,
+    start_tangent_weight=0.1,
+    end_tangent_weight=-0.3,
+    npts=50
+)
+
+Pt2 = np.array([Bottom_support_locations[1], Boundary_corners[0, 1]], dtype=float)
+
+(_, _, Screw_region_from_inside_to_bottom, middle_2_bottom, middle_tangent_2_bottom) = build_screw_region(
+    C=C,
+    Pt=Pt2,
+    theta_deg=30,
+    radius=Screw_surrounding_region_radius,
+    plastic_thickness=Plastic_thickness,
+    offset_amount=offset_amount,
+    start_tangent_sign=1.0,
+    start_tangent_weight=-0.1,
+    end_tangent_weight=-0.35,
+    npts=50
+)
+
+# --------------------------------------------------------------------------
+# Bottom truss reinforcement
+# --------------------------------------------------------------------------
+Point_truss_bottom, _, _, _, _ = build_point_truss(
+    middle_1_bottom,
+    middle_2_bottom,
+    middle_tangent_1_bottom,
+    middle_tangent_2_bottom,
+    theta_inside_min_deg=30,
+    theta_inside_max_deg=60,
+    theta_outside_min_deg=135.0,
+    theta_outside_max_deg=90,
+    yclip = np.array([None, None])
+)
+
+
+n_seg = Point_truss_bottom.shape[0] // 2
+Point_truss_segments_bottom_half = np.zeros((4, 3, n_seg), dtype=float)
+
+for k in range(n_seg):
+    seg = Point_truss_bottom[2*k:2*k+2, :]
+
+    Point_truss_inner_segments = offset_curve_xy(seg, offset_amount / 2)
+    Point_truss_outer_segments = offset_curve_xy(seg, -offset_amount / 2)
+
+    Point_truss_band = np.vstack([
+        Point_truss_inner_segments,
+        Point_truss_outer_segments[::-1]
+    ])
+
+    Point_truss_segments_bottom_half[:, :, k] = Point_truss_band
+    
+
+  
+
+  
+# ============================================================================
+# MID CONNECTOR
+# ============================================================================    
+    
+n_seg = Point_truss_bottom.shape[0] // 4 -1
+
+Mid_support_range = np.array([
+    np.min(Point_truss_bottom[:, 1]) * 0.75,
+    np.max(Point_truss_bottom[:, 1]) * 1.5
+], dtype=float)
+
+# maximum possible number of accepted segments = n_seg
+Mid_truss = np.zeros((4, 3, n_seg), dtype=float)
+
+c = 0
+for k in range(n_seg):
+    point0 = Point_truss_bottom[4*k-2, :]
+
+    if point0[1] < Mid_support_range[1] and point0[1] > Mid_support_range[0]:
+        pointmid = point0.copy()
+        pointmid[0] = 0
+
+        seg = np.array([
+            point0,
+            pointmid
+        ], dtype=float)
+
+        inner_segments = offset_curve_xy(seg,  offset_amount / 2)
+        outer_segments = offset_curve_xy(seg, -offset_amount / 2)
+
+        Mid_truss_band = np.vstack([
+            inner_segments,
+            outer_segments[::-1]
+        ])
+
+        Mid_truss[:, :, c] = Mid_truss_band
+        c = c + 1
+
+# keep only filled entries
+Mid_truss = Mid_truss[:, :, :c]
+
+
+# Combine all into one
+Point_truss_segments_bottom_half = np.concatenate((Point_truss_segments_bottom_half, Mid_truss), axis=2)
+    
+    
+# ============================================================================
+# ADDITIONAL ARM
+# ============================================================================       
+    
+arm1 = np.array([
+    centers[1, :],
+    centers[2, :],
+], dtype=float)
+
+arm1[:, 0] = arm1[:, 0] - Screw_surrounding_region_radius
+
+arm2 = arm1.copy()
+arm2[:, 0] = arm2[:, 0] + Plastic_thickness
+
+arm = np.vstack([
+    arm1,
+    arm2[::-1]
+])
+
+# make it 3D: (m,2) -> (m,3)
+arm_3d = np.column_stack([arm, np.zeros(arm.shape[0])])
+
+# make it (m,3,1)
+arm_3d = arm_3d[:, :, None]
+
+# push into existing (n,3,k) array along 3rd axis
+Point_truss_segments_bottom_half = np.concatenate(
+    (Point_truss_segments_bottom_half, arm_3d),
+    axis=2
+) 
+    
+    
+import matplotlib.pyplot as plt
+
+# -----------------------------
+# Plot
+# -----------------------------
+theta = np.linspace(0, 2 * np.pi, 500)
+
+plt.figure(figsize=(6, 6))
+
+# # Plot all link segments
+# for link in All_links:
+#     closed = np.vstack([link, link[0]])
+#     plt.plot(closed[:, 0], closed[:, 1])
+
+for k in range(Connection_zone_Q1.shape[2]):
+    arr = Connection_zone_Q1[:, :, k]
+    closed = np.vstack([arr, arr[0]])
+    plt.plot(closed[:, 0], closed[:, 1], '-o', linewidth=1.5, markersize=3, label='Q1' if k == 0 else "")
+
+for k in range(Connection_zone_Q2.shape[2]):
+    arr = Connection_zone_Q2[:, :, k]
+    closed = np.vstack([arr, arr[0]])
+    plt.plot(closed[:, 0], closed[:, 1], '-o', linewidth=1.5, markersize=3, label='Q2' if k == 0 else "")
+
+for k in range(Connection_zone_Q3.shape[2]):
+    arr = Connection_zone_Q3[:, :, k]
+    closed = np.vstack([arr, arr[0]])
+    plt.plot(closed[:, 0], closed[:, 1], '-o', linewidth=1.5, markersize=3, label='Q3' if k == 0 else "")
+
+for k in range(Connection_zone_Q4.shape[2]):
+    arr = Connection_zone_Q4[:, :, k]
+    closed = np.vstack([arr, arr[0]])
+    plt.plot(closed[:, 0], closed[:, 1], '-o', linewidth=1.5, markersize=3, label='Q4' if k == 0 else "")
+
+
+# -----------------------------
+# Plot annular circle boundaries
+# -----------------------------
+
+# Annulus 1:
+# outer radius = Screw_surrounding_region_radius
+# inner radius = Screw_surrounding_region_radius - offset_amount
+
+plt.plot(Screw_surrounding_region_radius * np.cos(theta), Screw_surrounding_region_radius * np.sin(theta), linestyle="--", label="Screw region outer")
+plt.plot(Screw_surrounding_region_radius_offset * np.cos(theta), Screw_surrounding_region_radius_offset * np.sin(theta), linestyle="--", label="Screw region inner")
+
+# Annulus 2:
+# outer radius = Mount_screw_radius + offset_amount
+# inner radius = Mount_screw_radius
+
+plt.plot(Mount_screw_radius_offset * np.cos(theta), Mount_screw_radius_offset * np.sin(theta), linestyle=":", label="Mount screw outer")
+plt.plot(Mount_screw_radius * np.cos(theta), Mount_screw_radius * np.sin(theta), linestyle=":", label="Mount screw inner")
+
+
+
+plt.plot(Screw_surrounding_region_radius * np.cos(theta) + centers[1,0], Screw_surrounding_region_radius * np.sin(theta) + centers[1,1], linestyle="--", label="Screw region outer")
+
+plt.plot(Screw_surrounding_region_radius * np.cos(theta) + centers[2,0], Screw_surrounding_region_radius * np.sin(theta) + centers[2,1], linestyle="--", label="Screw region outer")
+
+
+plt.plot(Motor_back_hole_radius * np.cos(theta), Motor_back_hole_radius * np.sin(theta))
+
+
+
+
+closed_inside = np.vstack([
+    Screw_region_from_inside_to_top,
+    Screw_region_from_inside_to_top[0]
+])
+
+closed_outside = np.vstack([
+    Screw_region_from_outside_to_top,
+    Screw_region_from_outside_to_top[0]
+])
+
+
+plt.plot(closed_inside[:, 0], closed_inside[:, 1])
+plt.plot(closed_outside[:, 0], closed_outside[:, 1])
+
+
+closed_outside_b = np.vstack([
+    Screw_region_from_outside_to_bottom,
+    Screw_region_from_outside_to_bottom[0]
+])
+
+closed_inside_b = np.vstack([
+    Screw_region_from_inside_to_bottom,
+    Screw_region_from_inside_to_bottom[0]
+])
+
+
+plt.plot(closed_outside_b[:, 0], closed_outside_b[:, 1])
+plt.plot(closed_inside_b[:, 0], closed_inside_b[:, 1])
+
+
+
+# plt.plot(outer[:, 0], outer[:, 1])
+# plt.plot(inner[:, 0], inner[:, 1])
+
+
+#plt.plot(P0[0], P0[1], 'ro', markersize=10) # 'ro' = red, circle marker
+
+
+
+# Point_truss_segments shape: (4, 3, n_seg)
+
+n_seg = Point_truss_segments_top_half.shape[2]
+
+
+for k in range(n_seg):
+    seg = Point_truss_segments_top_half[:, :, k]
+    plt.plot(seg[:, 0], seg[:, 1], '-o', linewidth=1.5, markersize=3)
+    
+    
+    
+# Point_truss_segments shape: (4, 3, n_seg)
+
+n_seg = Point_truss_segments_bottom_half.shape[2]
+for k in range(n_seg):
+    seg = Point_truss_segments_bottom_half[:, :, k]
+    plt.plot(seg[:, 0], seg[:, 1], '-o', linewidth=1.5, markersize=3)    
+
+
+
+plt.axis("equal")
+plt.grid(True)
+plt.legend()
+plt.show()    
+    
+
+
+
+
+
+import cadquery as cq
+import numpy as np
+
+
+# ============================================================
+# Settings
+# ============================================================
+extrude_height = Plastic_thickness*10
+output_step = "fan_structure_full.step"
+
+
+# ============================================================
+# Helpers
+# ============================================================
+import cadquery as cq
+import numpy as np
+
+
+def special_region_wire_from_pts3d(pts, tol=1e-9):
+    """
+    Build a closed wire with special treatment:
+      1) spline from 0 to (n-1)//2
+      2) line from (n-1)//2 to (n-1)//2 + 1
+      3) spline from (n-1)//2 + 1 to n-1
+      4) line from n-1 to 0
+    """
+    pts = np.asarray(pts, dtype=float)
+
+    # remove consecutive duplicate points
+    keep = [0]
+    for i in range(1, len(pts)):
+        if np.linalg.norm(pts[i] - pts[keep[-1]]) > tol:
+            keep.append(i)
+    pts = pts[keep]
+
+    # if already closed, drop repeated last point
+    if len(pts) > 1 and np.linalg.norm(pts[0] - pts[-1]) < tol:
+        pts = pts[:-1]
+
+    npts = pts.shape[0]
+    if npts < 4:
+        raise ValueError(f"Need at least 4 distinct points, got {npts}")
+
+    i_mid = (npts - 1) // 2
+    i_next = i_mid + 1
+
+    # piece 1: spline from 0 to i_mid
+    e1_pts = [cq.Vector(*p) for p in pts[0:i_mid + 1]]
+    e1 = cq.Edge.makeSpline(e1_pts)
+
+    # piece 2: line from i_mid to i_mid+1
+    e2 = cq.Edge.makeLine(cq.Vector(*pts[i_mid]), cq.Vector(*pts[i_next]))
+
+    # piece 3: spline from i_mid+1 to n-1
+    e3_pts = [cq.Vector(*p) for p in pts[i_next:]]
+    e3 = cq.Edge.makeSpline(e3_pts)
+
+    # piece 4: closing line from n-1 to 0
+    e4 = cq.Edge.makeLine(cq.Vector(*pts[-1]), cq.Vector(*pts[0]))
+
+    return cq.Wire.assembleEdges([e1, e2, e3, e4])
+
+
+def normal_closed_wire_from_pts3d(pts, tol=1e-9):
+    """
+    Normal closed polygon wire builder for all other profiles.
+    """
+    pts = np.asarray(pts, dtype=float)
+
+    keep = [0]
+    for i in range(1, len(pts)):
+        if np.linalg.norm(pts[i] - pts[keep[-1]]) > tol:
+            keep.append(i)
+    pts = pts[keep]
+
+    if len(pts) > 1 and np.linalg.norm(pts[0] - pts[-1]) < tol:
+        pts = pts[:-1]
+
+    if len(pts) < 3:
+        raise ValueError(f"Not enough distinct points to form a wire: {len(pts)}")
+
+    pts = np.vstack([pts, pts[0]])
+    return cq.Wire.makePolygon([cq.Vector(*p) for p in pts])
+
+
+def extrude_profile_with_wire_builder(pts, height, special=False):
+    """
+    Extrude closed profile using either the special wire builder or normal polygon wire.
+    """
+    if special:
+        wire = special_region_wire_from_pts3d(pts)
+    else:
+        wire = normal_closed_wire_from_pts3d(pts)
+
+    face = cq.Face.makeFromWires(wire)
+    solid = cq.Solid.extrudeLinear(face, cq.Vector(0, 0, height))
+    return solid
+
+
+
+def closed_wire_from_pts3d(pts, tol=1e-9):
+    pts = np.asarray(pts, dtype=float)
+
+    # remove consecutive duplicate points
+    keep = [0]
+    for i in range(1, len(pts)):
+        if np.linalg.norm(pts[i] - pts[keep[-1]]) > tol:
+            keep.append(i)
+    pts = pts[keep]
+
+    # remove duplicate last point if already closed
+    if len(pts) > 1 and np.linalg.norm(pts[0] - pts[-1]) < tol:
+        pts = pts[:-1]
+
+    # need at least 3 distinct points
+    if len(pts) < 3:
+        raise ValueError(f"Not enough distinct points to form a closed wire: {len(pts)}")
+
+    # now close exactly once
+    pts = np.vstack([pts, pts[0]])
+
+    return cq.Wire.makePolygon([cq.Vector(*p) for p in pts])
+
+def extrude_closed_profile_pts(pts, height):
+    """
+    Make a solid by extruding a closed planar profile defined by 3D points.
+    Assumes profile lies in a plane parallel to XY.
+    """
+    wire = closed_wire_from_pts3d(pts)
+    face = cq.Face.makeFromWires(wire)
+    solid = cq.Solid.extrudeLinear(face, cq.Vector(0, 0, height))
+    return solid
+
+
+def extrude_closed_profile_pts_2d(pts2d, height):
+    """
+    Make a solid by extruding a closed planar profile defined by 2D points in XY.
+    """
+    pts2d = np.asarray(pts2d, dtype=float)
+    pts3d = np.column_stack([pts2d, np.zeros(pts2d.shape[0])])
+    return extrude_closed_profile_pts(pts3d, height)
+
+
+# ============================================================
+# Collect solids
+# ============================================================
+solids = []
+
+# ------------------------------------------------------------
+# 1) Extrude the 4 screw regions with special wire treatment
+# ------------------------------------------------------------
+solids.append(extrude_profile_with_wire_builder(Screw_region_from_outside_to_top,    extrude_height, special=True))
+solids.append(extrude_profile_with_wire_builder(Screw_region_from_inside_to_top,     extrude_height, special=True))
+solids.append(extrude_profile_with_wire_builder(Screw_region_from_outside_to_bottom, extrude_height, special=True))
+solids.append(extrude_profile_with_wire_builder(Screw_region_from_inside_to_bottom,  extrude_height, special=True))
+
+# ------------------------------------------------------------
+# 2) Extrude each top truss segment
+# ------------------------------------------------------------
+for k in range(Point_truss_segments_top_half.shape[2]):
+    seg = Point_truss_segments_top_half[:, :, k]
+    solids.append(extrude_closed_profile_pts(seg, extrude_height))
+
+# ------------------------------------------------------------
+# 3) Extrude each bottom truss segment
+# ------------------------------------------------------------
+for k in range(Point_truss_segments_bottom_half.shape[2]):
+    seg = Point_truss_segments_bottom_half[:, :, k]
+    solids.append(extrude_closed_profile_pts(seg, extrude_height))
+
+# ------------------------------------------------------------
+# 4.1) Central thin annulus at origin
+# ------------------------------------------------------------
+a1 = np.deg2rad(90)
+a2 = np.deg2rad(225)
+
+r_in = Motor_back_hole_radius
+r_out = Motor_back_hole_radius + Plastic_thickness
+
+p1_out = (r_out * np.cos(a1), r_out * np.sin(a1))
+p2_out = (r_out * np.cos(a2), r_out * np.sin(a2))
+p1_in  = (r_in  * np.cos(a1), r_in  * np.sin(a1))
+p2_in  = (r_in  * np.cos(a2), r_in  * np.sin(a2))
+
+outer_arc = cq.Edge.makeThreePointArc(
+    cq.Vector(*p1_out, 0),
+    cq.Vector(-r_out, 0, 0),   # midpoint on 180 deg
+    cq.Vector(*p2_out, 0)
+)
+
+inner_arc = cq.Edge.makeThreePointArc(
+    cq.Vector(*p2_in, 0),
+    cq.Vector(-r_in, 0, 0),    # reversed so loop closes properly
+    cq.Vector(*p1_in, 0)
+)
+
+side1 = cq.Edge.makeLine(cq.Vector(*p1_in, 0), cq.Vector(*p1_out, 0))
+side2 = cq.Edge.makeLine(cq.Vector(*p2_out, 0), cq.Vector(*p2_in, 0))
+
+wire = cq.Wire.assembleEdges([side1, outer_arc, side2, inner_arc])
+face = cq.Face.makeFromWires(wire)
+central_annulus = cq.Solid.extrudeLinear(face, cq.Vector(0, 0, extrude_height))
+
+solids.append(central_annulus)
+
+# ------------------------------------------------------------
+# 4.2) Central thin annulus at origin
+# ------------------------------------------------------------
+
+
+
+
+
+# ============================================================
+# Cut holes early, as in your original sequence
+# Apply cut to all solids collected so far
+# ============================================================
+for idx in [1, 2]:
+    cx, cy = centers[idx, 0], centers[idx, 1]
+
+    cut_cyl = (
+        cq.Workplane("XY")
+        .center(float(cx), float(cy))
+        .circle(Screw_surrounding_region_radius)
+        .extrude(extrude_height)
+    ).val()
+
+    for s in range(len(solids)):
+        solids[s] = solids[s].cut(cut_cyl)
+
+# ------------------------------------------------------------
+# 5) Two screw-surrounding thin annuli at centers[1] and centers[2]
+# ------------------------------------------------------------
+for idx in [1, 2]:
+    cx, cy = centers[idx, 0], centers[idx, 1]
+
+    ring = (
+        cq.Workplane("XY")
+        .center(float(cx), float(cy))
+        .circle(Screw_surrounding_region_radius)
+        .circle(Screw_surrounding_region_radius - Plastic_thickness)
+        .extrude(extrude_height)
+    )
+    solids.append(ring.val())
+
+# ------------------------------------------------------------
+# 6) Two mount-screw thin annuli at centers[1] and centers[2]
+# ------------------------------------------------------------
+for idx in [1, 2]:
+    cx, cy = centers[idx, 0], centers[idx, 1]
+
+    ring = (
+        cq.Workplane("XY")
+        .center(float(cx), float(cy))
+        .circle(Mount_screw_radius + Plastic_thickness)
+        .circle(Mount_screw_radius)
+        .extrude(extrude_height)
+    )
+    solids.append(ring.val())
+
+# ------------------------------------------------------------
+# 7) Extrude each connection zone in Q2
+# ------------------------------------------------------------
+for k in range(Connection_zone_Q2.shape[2]):
+    poly2d = Connection_zone_Q2[:, :, k]
+    solids.append(extrude_closed_profile_pts_2d(poly2d, extrude_height))
+
+# ------------------------------------------------------------
+# 8) Extrude each connection zone in Q3
+# ------------------------------------------------------------
+for k in range(Connection_zone_Q3.shape[2]):
+    poly2d = Connection_zone_Q3[:, :, k]
+    solids.append(extrude_closed_profile_pts_2d(poly2d, extrude_height))
+
+# ============================================================
+# Create result as compound only (no fuse)
+# ============================================================
+result = cq.Compound.makeCompound(solids)
+
+# ============================================================
+# Mirror
+# ============================================================
+mirrored = result.mirror("YZ")
+result = cq.Compound.makeCompound([result, mirrored])
+
+# ============================================================
+# Export STEP
+# ============================================================
+cq.exporters.export(result, output_step)
+print(f"Exported {output_step}")
+    
